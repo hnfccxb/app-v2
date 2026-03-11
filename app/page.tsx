@@ -1,408 +1,560 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
-const DAILY_FREE_LIMIT = 3;
-const LOCAL_KEY = 'free_quota_status';
+type VoiceId = 'midnight' | 'hook' | 'sigma' | 'reddit';
 
-function getToday() {
-  // 标准化为 yyyy-mm-dd
-  const d = new Date();
-  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+type VoiceOption = {
+  id: VoiceId;
+  title: string;
+  vibe: string;
+  useCase: string;
+};
+
+const VOICES: VoiceOption[] = [
+  {
+    id: 'midnight',
+    title: '【午夜悬疑】',
+    vibe: '深沉男低音',
+    useCase: '适合真实犯罪/奇闻',
+  },
+  {
+    id: 'hook',
+    title: '【百万钩子】',
+    vibe: '极具活力的女声',
+    useCase: '适合开箱/带货',
+  },
+  {
+    id: 'sigma',
+    title: '【西格玛哲理】',
+    vibe: '冷酷男声',
+    useCase: '适合鸡汤/语录',
+  },
+  {
+    id: 'reddit',
+    title: '【Reddit 故事】',
+    vibe: '讲故事的慵懒男声',
+    useCase: '适合长文叙事/论坛故事',
+  },
+];
+
+function classNames(...xs: Array<string | false | null | undefined>) {
+  return xs.filter(Boolean).join(' ');
 }
-function getStoredQuota(): { date: string; count: number } {
-  if (typeof window === 'undefined') return { date: getToday(), count: DAILY_FREE_LIMIT };
-  try {
-    const raw = localStorage.getItem(LOCAL_KEY);
-    if (!raw) throw 0;
-    const parsed = JSON.parse(raw);
-    if (!parsed.date || typeof parsed.count !== 'number') throw 0;
-    return parsed;
-  } catch {
-    return { date: getToday(), count: DAILY_FREE_LIMIT };
+
+function clamp(n: number, min: number, max: number) {
+  return Math.max(min, Math.min(max, n));
+}
+
+function createSineWavUrl(opts?: { durationSec?: number; freqHz?: number }) {
+  const durationSec = opts?.durationSec ?? 2.2;
+  const freqHz = opts?.freqHz ?? 220;
+  const sampleRate = 44100;
+  const numSamples = Math.floor(durationSec * sampleRate);
+
+  // 16-bit PCM mono WAV
+  const bytesPerSample = 2;
+  const blockAlign = bytesPerSample;
+  const byteRate = sampleRate * blockAlign;
+  const dataSize = numSamples * bytesPerSample;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM fmt chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // channels
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, 16, true); // bits
+  writeStr(36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  const fadeIn = Math.floor(sampleRate * 0.02);
+  const fadeOut = Math.floor(sampleRate * 0.05);
+  const twoPi = Math.PI * 2;
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++) {
+    const t = i / sampleRate;
+    let amp = 0.12;
+    if (i < fadeIn) amp *= i / fadeIn;
+    if (i > numSamples - fadeOut) amp *= (numSamples - i) / fadeOut;
+    const s = Math.sin(twoPi * freqHz * t) * amp;
+    const pcm = Math.round(clamp(s, -1, 1) * 32767);
+    view.setInt16(offset, pcm, true);
+    offset += 2;
   }
-}
-function setStoredQuota(date: string, count: number) {
-  try {
-    localStorage.setItem(LOCAL_KEY, JSON.stringify({ date, count }));
-  } catch {}
+
+  const blob = new Blob([buffer], { type: 'audio/wav' });
+  return URL.createObjectURL(blob);
 }
 
-export default function Home() {
-  const [input, setInput] = useState('');
-  const [pending, setPending] = useState(false);
-  const [showResult, setShowResult] = useState(false);
-  const [steps, setSteps] = useState<string[]>([]);
-  const [error, setError] = useState<string | null>(null);
+export default function Page() {
+  const [selectedVoice, setSelectedVoice] = useState<VoiceId>('hook');
+  const [script, setScript] = useState(
+    '你绝对不敢相信，在太平洋深处隐藏着这样一个秘密……',
+  );
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [progress, setProgress] = useState(0);
 
-  const [freeQuota, setFreeQuota] = useState<{
-    date: string;
-    count: number;
-  }>({ date: getToday(), count: DAILY_FREE_LIMIT });
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const tickRef = useRef<number | null>(null);
 
-  // 付费弹窗控制
-  const [showPaywall, setShowPaywall] = useState(false);
-  const modalRef = useRef<HTMLDivElement>(null);
+  const canGenerate = useMemo(() => {
+    return !!selectedVoice && script.trim().length > 0 && !isGenerating;
+  }, [selectedVoice, script, isGenerating]);
 
-  // 初始化读取 localStorage
+  const voiceMeta = useMemo(() => {
+    return VOICES.find((v) => v.id === selectedVoice) ?? VOICES[0];
+  }, [selectedVoice]);
+
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const stored = getStoredQuota();
-    // 新一天自动重置
-    const today = getToday();
-    if (stored.date !== today) {
-      setFreeQuota({ date: today, count: DAILY_FREE_LIMIT });
-      setStoredQuota(today, DAILY_FREE_LIMIT);
-    } else {
-      setFreeQuota(stored);
-    }
+    return () => {
+      if (tickRef.current) window.clearInterval(tickRef.current);
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 防止背景滚动
   useEffect(() => {
-    if (showPaywall) {
-      document.body.style.overflow = 'hidden';
-    } else {
-      document.body.style.overflow = '';
-    }
+    if (!audioUrl) return;
     return () => {
-      document.body.style.overflow = '';
+      URL.revokeObjectURL(audioUrl);
     };
-  }, [showPaywall]);
+  }, [audioUrl]);
 
-  // 关闭弹窗时，如果 Esc 按键
-  useEffect(() => {
-    if (!showPaywall) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setShowPaywall(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showPaywall]);
-
-  const handleGenerate = async () => {
-    if (pending || !input.trim()) return;
-    // 免费额度用尽：弹出 paywall
-    if (freeQuota.count <= 0) {
-      setShowPaywall(true);
-      return;
-    }
-    setPending(true);
-    setShowResult(false);
-    setError(null);
-    setSteps([]);
-
-    try {
-      const res = await fetch('/api/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userInput: input }),
-      });
-
-      const data = (await res.json().catch(() => null)) as
-        | { content?: unknown; error?: unknown }
-        | null;
-
-      if (!res.ok) {
-        const msg =
-          typeof data?.error === 'string'
-            ? data.error
-            : `Request failed: ${res.status}`;
-        throw new Error(msg);
-      }
-
-      const content = typeof data?.content === 'string' ? data.content : '';
-      if (!content.trim()) throw new Error('AI returned empty content.');
-
-      // 解析 AI 返回的 3 步：按行拆分，去掉序号前缀，最多取 3 条
-      const parsed = content
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean)
-        .map((l) => l.replace(/^\s*\d+\s*[\.\、\)\-]\s*/, ''))
-        .slice(0, 3);
-
-      setSteps(parsed.length ? parsed : [content.trim()]);
-      setShowResult(true);
-
-      // ⭐ 成功返回才计数
-      const today = getToday();
-      let newCount = freeQuota.count;
-      // 只能当天 count-1
-      if (freeQuota.date === today && freeQuota.count > 0) {
-        newCount = freeQuota.count - 1;
-      }
-      setFreeQuota({ date: today, count: newCount });
-      setStoredQuota(today, newCount);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Unknown error';
-      setError(msg);
-      setShowResult(true);
-    } finally {
-      setPending(false);
+  const stopTicker = () => {
+    if (tickRef.current) {
+      window.clearInterval(tickRef.current);
+      tickRef.current = null;
     }
   };
 
-  // 付费弹窗阻止点击冒泡
-  const handleModalClick = (e: React.MouseEvent) => {
-    e.stopPropagation();
+  const startTicker = () => {
+    stopTicker();
+    tickRef.current = window.setInterval(() => {
+      const a = audioRef.current;
+      if (!a || !Number.isFinite(a.duration) || a.duration <= 0) return;
+      setProgress(a.currentTime / a.duration);
+    }, 80);
+  };
+
+  const resetPlaybackUi = () => {
+    stopTicker();
+    setIsPlaying(false);
+    setProgress(0);
+    const a = audioRef.current;
+    if (a) {
+      a.pause();
+      a.currentTime = 0;
+    }
+  };
+
+  const onGenerate = async () => {
+    if (!canGenerate) return;
+    setIsGenerating(true);
+    resetPlaybackUi();
+    setAudioUrl(null);
+
+    await new Promise((r) => window.setTimeout(r, 2000));
+
+    const freq =
+      selectedVoice === 'midnight'
+        ? 140
+        : selectedVoice === 'sigma'
+          ? 180
+          : selectedVoice === 'reddit'
+            ? 160
+            : 220;
+    setAudioUrl(createSineWavUrl({ durationSec: 2.4, freqHz: freq }));
+    setIsGenerating(false);
+  };
+
+  const togglePlay = async () => {
+    const a = audioRef.current;
+    if (!a) return;
+    if (!audioUrl) return;
+
+    if (isPlaying) {
+      a.pause();
+      setIsPlaying(false);
+      stopTicker();
+      return;
+    }
+
+    try {
+      await a.play();
+      setIsPlaying(true);
+      startTicker();
+    } catch {
+      // Autoplay might be blocked; keep UI stable.
+      setIsPlaying(false);
+      stopTicker();
+    }
+  };
+
+  const onScrub = (v: number) => {
+    const a = audioRef.current;
+    if (!a || !Number.isFinite(a.duration) || a.duration <= 0) return;
+    const next = clamp(v, 0, 1);
+    a.currentTime = next * a.duration;
+    setProgress(next);
+  };
+
+  const onDownload = async () => {
+    if (!audioUrl) return;
+    const a = document.createElement('a');
+    a.href = audioUrl;
+    a.download = `ViralVoiceAI-${voiceMeta.id}.wav`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
   };
 
   return (
-    <main className="min-h-screen bg-black text-white flex flex-col">
-      {/* Navbar */}
-      <nav className="w-full flex justify-between items-center px-8 py-6">
-        <span className="text-2xl font-bold tracking-wide bg-gradient-to-r from-[#53e4ff] to-[#b983ff] bg-clip-text text-transparent select-none drop-shadow-lg">
-          3800W.AI
-        </span>
-        <button className="px-6 py-2 rounded-full font-medium text-white bg-gradient-to-r from-[#304ffe] to-[#18ffff] hover:opacity-90 transition">
-          登录
-        </button>
-      </nav>
-      {/* Hero Section */}
-      <section className="flex flex-1 flex-col justify-center items-center text-center px-4 w-full max-w-2xl mx-auto">
-        <h1 className="text-5xl md:text-7xl font-extrabold bg-gradient-to-r from-[#53e4ff] via-[#63ffd3] to-[#b983ff] bg-clip-text text-transparent mb-6 drop-shadow-[0_4px_32px_rgba(89,255,255,0.20)]">
-          打造你的AI工作流
-        </h1>
-        <p className="text-lg md:text-2xl text-gray-300 font-light mb-12 max-w-xl">
-          让AI赋能企业与个人，高效连接未来。极致简约，极致智能。
-        </p>
-        
-        {/* 免费额度文字 */}
-        <div className="w-full max-w-xl text-xs mb-3 select-none text-gray-400 text-left px-2" style={{letterSpacing: '0.01em'}}>
-          剩余免费次数：
-          <span className={
-            freeQuota.count === 0
-              ? "font-bold text-[#ffbb00] dark:text-[#c57aff] drop-shadow-[0_0_8px_rgba(191,106,255,0.4)]"
-              : "font-bold text-gray-200"
-          }>
-            {freeQuota.count}/{DAILY_FREE_LIMIT}
-          </span>
-        </div>
-
-        {/* 极简高级感输入框 */}
-        <input
-          type="text"
-          className={`
-            w-full max-w-xl outline-none transition
-            rounded-2xl placeholder-gray-400 px-6 py-4 mb-6 bg-black/[.38]
-            border border-[#53e4ff]/30 
-            focus:border-[#b983ff] focus:ring-2 focus:ring-[#53e4ff]/40
-            text-lg shadow-inner backdrop-blur-md
-            ${pending ? 'opacity-50 pointer-events-none' : ''}
-          `}
-          placeholder="输入你的职业或痛点（例：我是自媒体，每天都爆款标题想破头）"
-          value={input}
-          disabled={pending}
-          onChange={(e) => setInput(e.target.value)}
-          autoFocus
-        />
-
-        {/* 交互主按钮（根据免费次数变色/变内容） */}
-        <button
-          className={`
-            relative w-full max-w-xl flex justify-center items-center
-            px-10 py-4 text-lg font-semibold rounded-full shadow-lg transition
-            before:absolute before:inset-0 before:rounded-full
-            ${pending
-              ? 'animate-pulse brightness-125 cursor-not-allowed'
-              : freeQuota.count === 0
-                ? 'bg-gradient-to-r from-[#ffbb00] via-[#c57aff] to-[#7e48eb] hover:scale-105 active:scale-95'
-                : 'bg-gradient-to-r from-[#304ffe] via-[#53e4ff] to-[#63ffd3] hover:scale-105 active:scale-95'}
-            ${freeQuota.count === 0
-              ? 'before:bg-gradient-to-r before:from-[#ffbb00]/30 before:to-[#c57aff]/30'
-              : 'before:bg-gradient-to-r before:from-[#53e4ff]/40 before:to-[#b983ff]/40'}
-            before:blur-xl before:opacity-70 before:z-[-1]
-          `}
-          onClick={handleGenerate}
-          disabled={pending || !input.trim()}
-        >
-          {pending ? (
-            <span className="flex items-center gap-2">
-              <svg className="animate-spin h-6 w-6 text-[#63ffd3]" viewBox="0 0 48 48" fill="none">
-                <circle className="opacity-20" cx="24" cy="24" r="20" stroke="#63ffd3" strokeWidth="4"/>
-                <path d="M44 24c0-11.046-8.954-20-20-20" stroke="#53e4ff" strokeWidth="4" strokeLinecap="round"/>
-              </svg>
-              <span className="drop-shadow-md">AI核心算力调度中...</span>
-            </span>
-          ) : freeQuota.count === 0 ? (
-              <span>
-                升级 PRO 版本解锁无限算力
-                <span className="text-xs font-bold ml-2 bg-gradient-to-r from-[#ffbb00] to-[#c57aff] bg-clip-text text-transparent">($9.9/月)</span>
-              </span>
-            ) : (
-              <span>一键生成专属AI工作流</span>
-            )}
-        </button>
-
-        {/* Glassmorphism 结果 */}
-        {showResult && (
-          <div
-            className="
-              mt-10 w-full max-w-xl
-              p-7 rounded-2xl
-              backdrop-blur-[8px] border border-white/20 bg-white/10
-              shadow-2xl
-              flex flex-col items-start
-              animate-fade-in
-              relative
-              before:content-[''] before:absolute before:inset-0
-              before:rounded-2xl before:z-[-1]
-              before:bg-gradient-to-tr before:from-[#53e4ff]/30 before:to-[#b983ff]/20
-            "
-          >
-            <span
-              className="
-                text-base font-bold py-1 px-4 mb-3 rounded-xl
-                bg-gradient-to-r from-[#53e4ff] via-[#63ffd3] to-[#b983ff] bg-clip-text text-transparent
-                animate-gradient-x uppercase tracking-wider
-              "
-            >
-              你的非线性杠杆方案
-            </span>
-            {error ? (
-              <div className="w-full rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-100">
-                {error}
-              </div>
-            ) : steps.length ? (
-              <ol className="list-decimal pl-6 space-y-2 text-lg font-medium text-white/90">
-                {steps.map((step, i) => (
-                  <li
-                    key={i}
-                    className="drop-shadow-[0_2px_12px_rgba(89,255,255,0.11)]"
-                  >
-                    {step}
-                  </li>
-                ))}
-              </ol>
-            ) : (
-              <div className="text-sm text-white/60">等待生成结果…</div>
-            )}
-          </div>
-        )}
-
-        {/* 付费弹窗 */}
-        {showPaywall && (
-          <div
-            className="fixed z-50 inset-0 flex items-center justify-center bg-black/[.74] backdrop-blur-[6px] animate-fade-in paywall-portal"
-            onClick={() => setShowPaywall(false)}
-          >
-            <div
-              ref={modalRef}
-              className="relative w-full max-w-lg px-8 py-10 rounded-3xl border border-purple-400/30 bg-gradient-to-br from-[#19172b]/90 via-[#16113e]/80 to-[#2e273f]/90 shadow-[0_4px_48px_8px_rgba(147,71,255,0.25)] glass-effect"
-              style={{
-                boxShadow: '0 2px 48px 0 rgba(255,187,0,0.1), 0 1.5px 40px 0 rgba(159,150,255,.18)'
-              }}
-              onClick={handleModalClick}
-            >
-              {/* 关闭按钮 */}
-              <button
-                className="absolute top-4 right-4 rounded-full p-2 bg-white/5 hover:bg-white/10 transition text-lg"
-                onClick={() => setShowPaywall(false)}
-                tabIndex={0}
-                aria-label="关闭"
-              >
-                <svg xmlns="http://www.w3.org/2000/svg" width={20} height={20} className="text-gray-300" fill="none" viewBox="0 0 20 20"><path stroke="#A084FF" strokeWidth="2" strokeLinecap="round" d="M5 5l10 10M15 5L5 15"/></svg>
-              </button>
-
-              {/* 标题 */}
-              <div className="text-2xl md:text-3xl font-extrabold animate-gradient-x bg-gradient-to-r from-[#ffbb00] via-[#c57aff] to-[#7e48eb] bg-clip-text text-transparent tracking-wider mb-3 drop-shadow-[0_2px_18px_rgba(147,71,255,0.18)]">
-                解锁你的非线性增长
-              </div>
-              <div className="text-base/loose text-gray-300 font-medium mb-8 tracking-wide">
-                变现，不止快人一步，更要遥遥领先。
-              </div>
-              
-              <ul className="space-y-4 mb-7">
-                <li className="flex items-start gap-3">
-                  <span className="block mt-1 text-xl text-gradient-gold">
-                    <svg width={24} height={24} fill="none" viewBox="0 0 24 24"><circle cx={12} cy={12} r={12} fill="url(#a)"/><path d="M8 12l3 3 5-5" stroke="#fff" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/><defs><linearGradient id="a" x1="0" x2="24" y1="0" y2="24" gradientUnits="userSpaceOnUse"><stop stopColor="#ffe27a"/><stop offset="1" stopColor="#ffbb00"/></linearGradient></defs></svg>
-                  </span>
-                  <span>
-                    <span className="font-bold text-white">无限制调用：</span>
-                    Pro 会员畅享无限 AI 工作流生成
-                  </span>
-                </li>
-                <li className="flex items-start gap-3">
-                  <span className="block mt-1 text-xl text-gradient-purple">
-                    <svg width={24} height={24} fill="none" viewBox="0 0 24 24"><circle cx={12} cy={12} r={12} fill="url(#b)"/><path d="M10 10.5l2 2 3-3" stroke="#fff" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/><defs><linearGradient id="b" x1="24" y1="0" x2="0" y2="24" gradientUnits="userSpaceOnUse"><stop stopColor="#c57aff"/><stop offset="1" stopColor="#7e48eb"/></linearGradient></defs></svg>
-                  </span>
-                  <span>
-                    <span className="font-bold text-white">独家变现模型：</span>
-                    解锁量身定制的高收益 SaaS 增长方案
-                  </span>
-                </li>
-                <li className="flex items-start gap-3">
-                  <span className="block mt-1 text-xl text-gradient-cyan">
-                    <svg width={24} height={24} fill="none" viewBox="0 0 24 24"><circle cx={12} cy={12} r={12} fill="url(#c)"/><path d="M12 17v-5m0 0V7m0 5h5m-5 0H7" stroke="#fff" strokeWidth="2.5" strokeLinecap="round"/><defs><linearGradient id="c" x1="0" y1="0" x2="20" y2="24" gradientUnits="userSpaceOnUse"><stop stopColor="#63ffd3"/><stop offset="1" stopColor="#36d1c4"/></linearGradient></defs></svg>
-                  </span>
-                  <span>
-                    <span className="font-bold text-white">优先 AI 算力：</span>
-                    高峰期极速通过，无需排队
-                  </span>
-                </li>
-              </ul>
-              {/* 前往 Stripe 支付按钮：现在是能在新标签页打开的 <a> 链接 */}
-              <a
-                href="https://buy.stripe.com/test_9B6eVefmpg2A1XbdX58Ra00"
-                target="_blank"
-                rel="noopener"
-                className="block w-full text-center rounded-full py-4 text-lg font-bold text-white shadow-[0_2px_24px_0_rgba(191,106,255,0.23)]
-                  bg-gradient-to-r from-[#ffbb00] via-[#c57aff] to-[#7e48eb] hover:opacity-95 active:scale-98 transition
-                  animate-fade-in
-                  tracking-wide"
-              >
-                前往 Stripe 支付，立即解锁 PRO
-              </a>
-            </div>
-            <style>{`
-              .text-gradient-gold {
-                background: linear-gradient(90deg,#ffe27a 10%,#ffbb00 90%);
-                -webkit-background-clip: text;
-                -webkit-text-fill-color: transparent;
-                background-clip: text;
-                text-fill-color: transparent;
-              }
-              .text-gradient-purple {
-                background: linear-gradient(90deg,#c57aff 10%,#7e48eb 90%);
-                -webkit-background-clip: text;
-                -webkit-text-fill-color: transparent;
-                background-clip: text;
-                text-fill-color: transparent;
-              }
-              .text-gradient-cyan {
-                background: linear-gradient(90deg,#63ffd3 10%,#36d1c4 90%);
-                -webkit-background-clip: text;
-                -webkit-text-fill-color: transparent;
-                background-clip: text;
-                text-fill-color: transparent;
-              }
-              .glass-effect {
-                /* 微妙渐变发光和模糊质感融入暗黑风 */
-                box-shadow: 0 0 20px 0 #7e48eb22, 0 4px 40px 8px #2e273f33;
-                border: 1.5px solid #b983ff33;
-                backdrop-filter: blur(16px) saturate(130%) brightness(1.10);
-              }
-              .paywall-portal {
-                animation: fade-in 0.74s cubic-bezier(.38,.03,.41,1.15);
-              }
-            `}</style>
-          </div>
-        )}
-      </section>
-      {/* 动画 keyframe（可选，为fade-in/渐变效果） */}
-      <style>{`
-        @keyframes fade-in { from { opacity: 0; transform: translateY(40px);} to { opacity: 1; transform: none;} }
-        .animate-fade-in { animation: fade-in 0.85s cubic-bezier(.56,.13,.52,1.23); }
-        @keyframes gradient-x {
-          0% { background-position: 0% 50%;}
-          100% { background-position: 100% 50%;}
+    <div className="min-h-screen bg-black text-white selection:bg-fuchsia-500/40 selection:text-white">
+      <style jsx global>{`
+        @keyframes vvGlow {
+          0%,
+          100% {
+            filter: drop-shadow(0 0 10px rgba(168, 85, 247, 0.35))
+              drop-shadow(0 0 30px rgba(59, 130, 246, 0.2));
+          }
+          50% {
+            filter: drop-shadow(0 0 18px rgba(168, 85, 247, 0.6))
+              drop-shadow(0 0 40px rgba(59, 130, 246, 0.35));
+          }
         }
-        .animate-gradient-x {
-          background-size: 200% 200%;
-          animation: gradient-x 2.5s linear infinite alternate;
+        @keyframes vvBreath {
+          0%,
+          100% {
+            transform: translateZ(0) scale(1);
+            filter: drop-shadow(0 0 0 rgba(168, 85, 247, 0.0));
+            opacity: 0.92;
+          }
+          50% {
+            transform: translateZ(0) scale(1.01);
+            filter: drop-shadow(0 0 22px rgba(168, 85, 247, 0.55))
+              drop-shadow(0 0 38px rgba(59, 130, 246, 0.35));
+            opacity: 1;
+          }
+        }
+        @keyframes vvWave {
+          0% {
+            background-position: 0% 50%;
+          }
+          100% {
+            background-position: 200% 50%;
+          }
+        }
+        @keyframes vvSpin {
+          to {
+            transform: rotate(360deg);
+          }
         }
       `}</style>
-    </main>
+
+      <div className="pointer-events-none absolute inset-0 overflow-hidden">
+        <div className="absolute left-1/2 top-[-240px] h-[520px] w-[520px] -translate-x-1/2 rounded-full bg-gradient-to-br from-fuchsia-500/25 via-indigo-500/10 to-cyan-400/10 blur-3xl" />
+        <div className="absolute bottom-[-260px] right-[-180px] h-[520px] w-[520px] rounded-full bg-gradient-to-tr from-cyan-400/18 via-blue-500/12 to-fuchsia-500/18 blur-3xl" />
+        <div className="absolute inset-0 bg-[radial-gradient(circle_at_30%_20%,rgba(168,85,247,0.14),transparent_40%),radial-gradient(circle_at_70%_35%,rgba(59,130,246,0.12),transparent_45%),radial-gradient(circle_at_50%_90%,rgba(34,211,238,0.10),transparent_40%)]" />
+        <div className="absolute inset-0 opacity-[0.16] [background-image:linear-gradient(to_right,rgba(255,255,255,0.06)_1px,transparent_1px),linear-gradient(to_bottom,rgba(255,255,255,0.06)_1px,transparent_1px)] [background-size:40px_40px]" />
+      </div>
+
+      <header className="relative mx-auto w-full max-w-6xl px-5 pt-6">
+        <nav className="flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div
+              className="select-none font-mono text-lg font-semibold tracking-tight"
+              style={{ animation: 'vvGlow 2.8s ease-in-out infinite' }}
+            >
+              <span className="bg-gradient-to-r from-fuchsia-400 via-purple-300 to-cyan-300 bg-clip-text text-transparent">
+                ViralVoice.AI
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <div className="hidden items-center rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs text-white/70 backdrop-blur md:flex">
+              剩余额度：<span className="ml-1 text-white/90">3/3</span>
+            </div>
+            <button
+              type="button"
+              className="rounded-full bg-gradient-to-b from-amber-300 to-amber-500 px-4 py-2 text-sm font-semibold text-black shadow-[0_0_0_1px_rgba(251,191,36,0.35),0_10px_30px_rgba(251,191,36,0.20)] transition hover:brightness-110 active:brightness-95"
+            >
+              升级 PRO
+            </button>
+          </div>
+        </nav>
+      </header>
+
+      <main className="relative mx-auto w-full max-w-6xl px-5 pb-20 pt-10">
+        <section className="mb-10">
+          <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs text-white/70 backdrop-blur">
+            <span className="h-1.5 w-1.5 rounded-full bg-fuchsia-400 shadow-[0_0_18px_rgba(168,85,247,0.9)]" />
+            为无脸短视频创作者打造的情感语音引擎
+          </div>
+
+          <h1 className="mt-5 text-balance text-4xl font-extrabold tracking-tight sm:text-5xl lg:text-6xl">
+            <span className="bg-gradient-to-r from-fuchsia-400 via-purple-300 to-cyan-300 bg-clip-text text-transparent">
+              爆款制造机：专为无脸短视频训练的 AI 声音
+            </span>
+          </h1>
+
+          <p className="mt-4 max-w-3xl text-pretty text-sm leading-7 text-white/60 sm:text-base">
+            丢掉剪映那些烂大街的机器音。用极具煽动性的情感语音，让你的 TikTok/Shorts
+            完播率飙升 300%。
+          </p>
+        </section>
+
+        <section className="grid gap-6 lg:grid-cols-12">
+          <div className="lg:col-span-5">
+            <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-5 shadow-[0_0_0_1px_rgba(255,255,255,0.02),0_25px_60px_rgba(0,0,0,0.6)] backdrop-blur">
+              <div className="mb-4 flex items-center justify-between">
+                <div>
+                  <div className="text-sm font-semibold text-white/90">模块 A：声音挑选</div>
+                  <div className="mt-1 text-xs text-white/50">选择一个“爆款声线模板”</div>
+                </div>
+                <div className="rounded-full border border-white/10 bg-black/30 px-3 py-1 text-xs text-white/60">
+                  已选：<span className="text-white/85">{voiceMeta.title}</span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {VOICES.map((v) => {
+                  const active = v.id === selectedVoice;
+                  return (
+                    <button
+                      key={v.id}
+                      type="button"
+                      onClick={() => setSelectedVoice(v.id)}
+                      className={classNames(
+                        'group relative rounded-xl border bg-black/30 p-4 text-left transition',
+                        'border-white/10 hover:border-white/20',
+                        active &&
+                          'border-fuchsia-400/70 shadow-[0_0_0_1px_rgba(168,85,247,0.35),0_0_40px_rgba(168,85,247,0.12)]',
+                      )}
+                    >
+                      <div
+                        className={classNames(
+                          'pointer-events-none absolute inset-0 rounded-xl opacity-0 transition',
+                          active && 'opacity-100',
+                        )}
+                        style={{
+                          background:
+                            'radial-gradient(circle at 30% 20%, rgba(168,85,247,0.18), transparent 55%), radial-gradient(circle at 80% 70%, rgba(34,211,238,0.12), transparent 55%)',
+                        }}
+                      />
+                      <div className="relative">
+                        <div className="text-sm font-semibold text-white/90">{v.title}</div>
+                        <div className="mt-1 text-xs text-white/55">{v.vibe}</div>
+                        <div className="mt-3 text-xs text-white/45">{v.useCase}</div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          <div className="lg:col-span-7">
+            <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-5 shadow-[0_0_0_1px_rgba(255,255,255,0.02),0_25px_60px_rgba(0,0,0,0.6)] backdrop-blur">
+              <div className="mb-4">
+                <div className="text-sm font-semibold text-white/90">模块 B：文案输入区</div>
+                <div className="mt-1 text-xs text-white/50">
+                  写出你的“钩子 + 反转 + 结尾引导”，AI 会注入情绪与节奏
+                </div>
+              </div>
+
+              <textarea
+                value={script}
+                onChange={(e) => setScript(e.target.value)}
+                rows={7}
+                placeholder="在此输入你的爆款文案，支持中英文... (例如：你绝对不敢相信，在太平洋深处隐藏着这样一个秘密...)"
+                className={classNames(
+                  'w-full resize-none rounded-2xl border border-white/10 bg-black/40 px-4 py-4',
+                  'text-sm leading-7 text-white/90 placeholder:text-white/30',
+                  'shadow-[inset_0_0_0_1px_rgba(255,255,255,0.02)] outline-none',
+                  'focus:border-fuchsia-400/50 focus:shadow-[0_0_0_1px_rgba(168,85,247,0.25),0_0_40px_rgba(59,130,246,0.10)]',
+                )}
+              />
+
+              <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="text-xs text-white/45">
+                  <span className="text-white/60">提示：</span>
+                  前 1.5 秒务必“强钩子”；中段给信息密度；结尾给互动指令。
+                </div>
+                <div className="text-xs text-white/45">
+                  字数：<span className="text-white/70">{script.trim().length}</span>
+                </div>
+              </div>
+
+              <div className="mt-6">
+                <button
+                  type="button"
+                  onClick={onGenerate}
+                  disabled={!canGenerate}
+                  className={classNames(
+                    'relative w-full overflow-hidden rounded-2xl px-6 py-5 text-base font-semibold',
+                    'transition active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60',
+                    'bg-gradient-to-r from-fuchsia-500 via-indigo-500 to-cyan-400 text-white',
+                  )}
+                  style={{ animation: !isGenerating ? 'vvBreath 2.1s ease-in-out infinite' : undefined }}
+                >
+                  <span className="pointer-events-none absolute inset-0 opacity-70 [background:radial-gradient(circle_at_20%_10%,rgba(255,255,255,0.25),transparent_45%),radial-gradient(circle_at_80%_70%,rgba(255,255,255,0.18),transparent_50%)]" />
+                  <span className="pointer-events-none absolute inset-0 opacity-40 [background-image:linear-gradient(90deg,transparent,rgba(255,255,255,0.25),transparent)] [background-size:220px_100%] [background-position:-220px_0] motion-safe:animate-[vvWave_1.8s_linear_infinite]" />
+
+                  <span className="relative inline-flex items-center justify-center gap-3">
+                    {isGenerating ? (
+                      <>
+                        <span
+                          className="h-5 w-5 rounded-full border-2 border-white/30 border-t-white"
+                          style={{ animation: 'vvSpin 0.8s linear infinite' }}
+                        />
+                        AI 情感注入中...
+                      </>
+                    ) : (
+                      '一键生成爆款音频'
+                    )}
+                  </span>
+                </button>
+
+                {audioUrl ? (
+                  <div className="mt-6 rounded-2xl border border-white/10 bg-white/10 p-4 shadow-[0_0_0_1px_rgba(255,255,255,0.03),0_30px_80px_rgba(0,0,0,0.65)] backdrop-blur-xl">
+                    <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-white/90">
+                          生成成功 · {voiceMeta.title}{' '}
+                          <span className="text-white/50">（Demo）</span>
+                        </div>
+                        <div className="mt-1 truncate text-xs text-white/55">
+                          {voiceMeta.vibe} · {voiceMeta.useCase}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={togglePlay}
+                          className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-black/40 text-white/85 shadow-[0_0_0_1px_rgba(255,255,255,0.02)] transition hover:border-white/20"
+                          aria-label={isPlaying ? '暂停' : '播放'}
+                        >
+                          {isPlaying ? (
+                            <div className="flex gap-1">
+                              <span className="h-4 w-1 rounded bg-white/85" />
+                              <span className="h-4 w-1 rounded bg-white/85" />
+                            </div>
+                          ) : (
+                            <div className="ml-0.5 h-0 w-0 border-b-[8px] border-l-[14px] border-t-[8px] border-b-transparent border-l-white/85 border-t-transparent" />
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={onDownload}
+                          className="rounded-xl bg-gradient-to-b from-emerald-400 to-emerald-600 px-4 py-2 text-sm font-semibold text-black shadow-[0_0_0_1px_rgba(16,185,129,0.35),0_14px_40px_rgba(16,185,129,0.20)] transition hover:brightness-110 active:brightness-95"
+                        >
+                          下载 MP3
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="mt-4">
+                      <div
+                        className="relative h-12 w-full cursor-pointer overflow-hidden rounded-2xl border border-white/10 bg-black/40"
+                        onClick={(e) => {
+                          const rect = (e.currentTarget as HTMLDivElement).getBoundingClientRect();
+                          const x = (e.clientX - rect.left) / rect.width;
+                          onScrub(x);
+                        }}
+                        role="slider"
+                        aria-label="进度条"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={Math.round(progress * 100)}
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === 'ArrowLeft') onScrub(progress - 0.03);
+                          if (e.key === 'ArrowRight') onScrub(progress + 0.03);
+                          if (e.key === ' ') {
+                            e.preventDefault();
+                            void togglePlay();
+                          }
+                        }}
+                      >
+                        <div
+                          className="absolute inset-0 opacity-90"
+                          style={{
+                            background:
+                              'linear-gradient(90deg, rgba(168,85,247,0.0), rgba(168,85,247,0.35), rgba(34,211,238,0.25), rgba(168,85,247,0.0))',
+                            backgroundSize: '220% 100%',
+                            animation: 'vvWave 1.6s linear infinite',
+                          }}
+                        />
+                        <div className="absolute inset-0 opacity-25 [background-image:linear-gradient(to_right,rgba(255,255,255,0.10)_1px,transparent_1px)] [background-size:14px_100%]" />
+
+                        <div
+                          className="absolute left-0 top-0 h-full bg-gradient-to-r from-fuchsia-400/55 via-indigo-400/45 to-cyan-300/45"
+                          style={{ width: `${Math.round(progress * 100)}%` }}
+                        />
+
+                        <div
+                          className="absolute top-1/2 h-6 w-6 -translate-y-1/2 rounded-full border border-white/20 bg-white/10 backdrop-blur"
+                          style={{ left: `calc(${Math.round(progress * 100)}% - 12px)` }}
+                        />
+                        <div className="absolute bottom-2 right-3 text-[11px] text-white/60">
+                          {Math.round(progress * 100)}%
+                        </div>
+                      </div>
+                      <audio
+                        ref={(el) => {
+                          audioRef.current = el;
+                          if (!el) return;
+                          el.onended = () => {
+                            setIsPlaying(false);
+                            stopTicker();
+                            setProgress(1);
+                            window.setTimeout(() => setProgress(0), 250);
+                          };
+                          el.onpause = () => {
+                            setIsPlaying(false);
+                            stopTicker();
+                          };
+                          el.onplay = () => {
+                            setIsPlaying(true);
+                            startTicker();
+                          };
+                        }}
+                        src={audioUrl ?? undefined}
+                        preload="auto"
+                      />
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer className="relative mx-auto w-full max-w-6xl px-5 pb-10 text-xs text-white/35">
+        <div className="flex flex-col gap-2 border-t border-white/10 pt-6 sm:flex-row sm:items-center sm:justify-between">
+          <div>© {new Date().getFullYear()} ViralVoice.AI · 极简暗黑科技风</div>
+          <div className="text-white/30">
+            Demo 页面：点击生成后为本地合成音频（用于展示 UI 与交互）
+          </div>
+        </div>
+      </footer>
+    </div>
   );
 }
