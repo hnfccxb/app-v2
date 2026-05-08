@@ -1,0 +1,5 @@
+2026/05/04-10:25:39.923 2308 Creating DB D:\Git\projects\app-v2\xhs_user_data\Default\Local Storage\leveldb since it was missing.
+2026/05/04-10:25:39.947 2308 Reusing MANIFEST D:\Git\projects\app-v2\xhs_user_data\Default\Local Storage\leveldb/MANIFEST-000001
+2026/05/04-10:26:39.972 3c14 Level-0 table #5: started
+2026/05/04-10:26:39.975 3c14 Level-0 table #5: 24978 bytes OK
+2026/05/04-10:26:39.978 3c14 Delete type=0 #3
