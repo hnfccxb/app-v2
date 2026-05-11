@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { MonetizationLoopPanel } from './components/MonetizationLoopPanel';
 import { ResultPanel, type ContentResult } from './components/ResultPanel';
 import { Workbench } from './components/Workbench';
 
@@ -124,6 +125,7 @@ export default function Page() {
       </header>
 
       <main className="mx-auto w-full max-w-5xl px-5 pb-16">
+        <MonetizationLoopPanel />
         <div className="grid gap-4 md:grid-cols-2">
           <Workbench
             selectedTitle={selectedTitle}
