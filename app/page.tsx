@@ -36,7 +36,6 @@ export default function Page() {
     () => phase !== 'scouting' && phase !== 'generating',
     [phase],
   );
-
   const canGenerate = useMemo(
     () => !!selectedTitle && phase !== 'scouting' && phase !== 'generating',
     [selectedTitle, phase],
