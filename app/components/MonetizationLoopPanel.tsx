@@ -67,11 +67,17 @@ export function MonetizationLoopPanel() {
         body: JSON.stringify({ presetId: selected.id }),
       });
       const data = (await res.json().catch(() => null)) as
-        | { imageUrls?: unknown; error?: unknown }
+        | { imageUrls?: unknown; error?: unknown; message?: unknown; details?: unknown }
         | null;
       if (!res.ok) {
-        const msg = typeof data?.error === 'string' ? data.error : '出片失败，请重试。';
-        throw new Error(msg);
+        const msg =
+          typeof data?.message === 'string'
+            ? data.message
+            : typeof data?.error === 'string'
+              ? data.error
+              : '出片失败，请重试。';
+        const details = typeof data?.details === 'string' ? data.details : '';
+        throw new Error(details ? `${msg}\n${details}` : msg);
       }
       const urls = Array.isArray(data?.imageUrls)
         ? data!.imageUrls!.filter((x): x is string => typeof x === 'string' && x.length > 0)
