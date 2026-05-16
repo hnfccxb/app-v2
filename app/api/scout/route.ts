@@ -5,6 +5,8 @@ import * as XLSX from 'xlsx';
 
 export const dynamic = 'force-dynamic';
 
+const HOT_LIST_XLSX = path.join('data', '今日爆款清单_最新.xlsx');
+
 function toText(v: unknown) {
   if (typeof v === 'string') return v.trim();
   if (typeof v === 'number') return String(v);
@@ -12,7 +14,7 @@ function toText(v: unknown) {
 }
 
 async function readTitlesFromExcel() {
-  const filePath = path.join(process.cwd(), '今日爆款清单_最新.xlsx');
+  const filePath = path.join(process.cwd(), HOT_LIST_XLSX);
   const buf = await fs.readFile(filePath);
   const wb = XLSX.read(buf, { type: 'buffer' });
   const firstSheet = wb.SheetNames[0];
@@ -54,7 +56,7 @@ export async function GET() {
       {
         error:
           message.includes('ENOENT') || message.includes('no such file')
-            ? '找不到《今日爆款清单_最新.xlsx》。请先运行 super_scout.py 生成它。'
+            ? `找不到《${HOT_LIST_XLSX}》。请先运行 scripts/scout.py 生成它。`
             : message,
       },
       { status: 500 },

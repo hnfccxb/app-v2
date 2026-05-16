@@ -3,8 +3,10 @@ from dotenv import load_dotenv
 import openai
 import pandas as pd
 
+from xhs_paths import HOT_LIST_XLSX, PROJECT_ROOT
+
 # 1. 明确指定加载 .env.local 文件
-load_dotenv(".env.local")
+load_dotenv(PROJECT_ROOT / ".env.local")
 
 # 2. 从环境变量中获取 Key
 # 💡 请确认你在 .env.local 里的变量名到底是 DEEPSEEK_API_KEY 
@@ -51,13 +53,15 @@ def generate_content(title):
     return response.choices[0].message.content
 
 # 1. 读取之前的侦察结果
-df = pd.read_excel("今日爆款清单_最新.xlsx")
+df = pd.read_excel(HOT_LIST_XLSX)
 
 # 2. 拿第一个爆款标题进行“洗稿重塑”
 target_title = df.iloc[0]['标题'] # 自动取 Excel 第一行
 final_package = generate_content(target_title)
 
 # 3. 保存素材包
-with open("今日发布素材包.md", "w", encoding="utf-8") as f:
+output_md = PROJECT_ROOT / "data" / "今日发布素材包.md"
+output_md.parent.mkdir(parents=True, exist_ok=True)
+with open(output_md, "w", encoding="utf-8") as f:
     f.write(final_package)
-print("✨ 素材工厂加工完毕！请查看：今日发布素材包.md")
+print(f"✨ 素材工厂加工完毕！请查看：{output_md}")

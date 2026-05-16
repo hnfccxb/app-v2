@@ -1,12 +1,13 @@
 import asyncio
 from playwright.async_api import async_playwright
 import pandas as pd
-import os
+
+from xhs_paths import HOT_LIST_XLSX, PROJECT_ROOT, ensure_data_dir
 
 async def run_super_scout():
     async with async_playwright() as p:
         # 指定一个文件夹来存放浏览器数据（模拟真实用户 profile）
-        user_data_dir = os.path.join(os.getcwd(), "xhs_user_data")
+        user_data_dir = str(PROJECT_ROOT / "xhs_user_data")
         
         # 启动持久化上下文
         context = await p.chromium.launch_persistent_context(
@@ -63,9 +64,10 @@ async def run_super_scout():
                 continue
 
         if notes_data:
+            ensure_data_dir()
             df = pd.DataFrame(notes_data)
-            df.to_excel("今日爆款清单_最新.xlsx", index=False)
-            print("✅ 数据已入库！‘今日爆款清单_最新.xlsx’")
+            df.to_excel(HOT_LIST_XLSX, index=False)
+            print(f"✅ 数据已入库：{HOT_LIST_XLSX}")
         
         # 保持一下，不要立刻关闭，让你看一眼结果
         await page.wait_for_timeout(5000)
