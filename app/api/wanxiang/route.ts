@@ -4,21 +4,27 @@ import { XHS_REPORT_MONETIZATION_PRESETS } from '@/app/data/xhsReportMonetizatio
 export const dynamic = 'force-dynamic';
 export const maxDuration = 120;
 
-const CREATE_URL =
+const IMAGE_SYNTHESIS_URL =
   'https://dashscope.aliyuncs.com/api/v1/services/aigc/text2image/image-synthesis';
-const taskUrl = (taskId: string) =>
+
+const taskStatusUrl = (taskId: string) =>
   `https://dashscope.aliyuncs.com/api/v1/tasks/${encodeURIComponent(taskId)}`;
 
-/** 通义万相 v1（旧版，部分账号可能无权限） */
-const MODEL_V1 = 'wanx-v1';
-/** 通义万相 2.1 极速版（用户所称 wanx-v2.1 的官方 model id） */
-const MODEL_V21 = 'wanx2.1-t2i-turbo';
+/** 发给万相前自动加在正向提示词前的增强前缀 */
+const PROMPT_PREFIX = '(High quality, realistic, xiaohongshu style)';
+
+const MODEL_PRIMARY = 'wanx-v1';
+/** DashScope 文档中的 2.1 系列常以 wanx2.x 命名；若你控制台开通的是其它 id，请改此处 */
+const MODEL_FALLBACK = 'wanx-v2.1';
+
+const POLL_INTERVAL_MS = 1500;
+const POLL_DEADLINE_MS = 110_000;
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-type TaskBody = {
+type DashScopeTaskJson = {
   output?: {
     task_id?: string;
     task_status?: string;
@@ -30,19 +36,15 @@ type TaskBody = {
   code?: string;
 };
 
-type CreateResult =
-  | { ok: true; taskId: string; model: string; raw: string }
-  | { ok: false; status: number; body: TaskBody; raw: string; model: string };
-
-function buildCreatePayload(
+function buildSynthesisBody(
   model: string,
   input: { prompt: string; negative_prompt?: string },
-) {
+): Record<string, unknown> {
   const parameters: Record<string, string | number | boolean> = {
     size: '720*1280',
     n: 1,
   };
-  if (model === MODEL_V1) {
+  if (model === MODEL_PRIMARY) {
     parameters.style = '<auto>';
   } else {
     parameters.prompt_extend = false;
@@ -50,144 +52,138 @@ function buildCreatePayload(
   return { model, input, parameters };
 }
 
-function isWanxV1PermissionError(status: number, body: TaskBody, raw: string): boolean {
-  if (status === 403 || status === 404) return true;
-
-  const code = `${body.code ?? body.output?.code ?? ''}`.toLowerCase();
-  const msg = `${body.message ?? body.output?.message ?? raw}`.toLowerCase();
-
-  const permissionCodes = [
-    'accessdenied',
-    'nopermission',
-    'forbidden',
-    'modelnotfound',
-    'modelaccessdenied',
-    'invalidmodel',
-    'modelnotauthorized',
-  ];
-  if (permissionCodes.some((c) => code.includes(c))) return true;
-
-  const permissionHints = [
-    'permission',
-    'not authorized',
-    'no permission',
-    '无权',
-    '权限',
-    '未开通',
-    'not available',
-    'does not have access',
-    'model access',
-    'wanx-v1',
-    'wanx_v1',
-  ];
-  return permissionHints.some((h) => msg.includes(h));
+function parseDashScopeJson(text: string): DashScopeTaskJson | null {
+  try {
+    return JSON.parse(text) as DashScopeTaskJson;
+  } catch {
+    return null;
+  }
 }
 
-async function createImageTask(
+async function createAsyncTask(
   apiKey: string,
   model: string,
   input: { prompt: string; negative_prompt?: string },
-): Promise<CreateResult> {
-  console.log('Using Key:', process.env.DASHSCOPE_API_KEY?.substring(0, 5));
-  console.log('[wanxiang] create task', { model, promptLen: input.prompt.length });
-
-  const createRes = await fetch(CREATE_URL, {
+): Promise<
+  | { ok: true; taskId: string; raw: string }
+  | { ok: false; httpStatus: number; message: string; code?: string; raw: string }
+> {
+  const res = await fetch(IMAGE_SYNTHESIS_URL, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiKey}`,
       'X-DashScope-Async': 'enable',
     },
-    body: JSON.stringify(buildCreatePayload(model, input)),
+    body: JSON.stringify(buildSynthesisBody(model, input)),
   });
 
-  const raw = await createRes.text();
-  let body: TaskBody;
-  try {
-    body = JSON.parse(raw) as TaskBody;
-  } catch {
+  const raw = await res.text();
+  const json = parseDashScopeJson(raw);
+
+  if (!json) {
     return {
       ok: false,
-      status: createRes.status || 502,
-      body: { message: '响应非 JSON' },
+      httpStatus: res.status || 502,
+      message: 'DashScope 返回非 JSON，无法创建任务。',
       raw,
-      model,
     };
   }
 
-  if (!createRes.ok) {
-    return { ok: false, status: createRes.status, body, raw, model };
+  if (!res.ok) {
+    const msg =
+      json.message ??
+      json.output?.message ??
+      `创建任务失败（HTTP ${res.status}）。`;
+    return {
+      ok: false,
+      httpStatus: res.status,
+      message: msg,
+      code: json.code ?? json.output?.code,
+      raw,
+    };
   }
 
-  const taskId = body.output?.task_id;
+  const taskId = json.output?.task_id;
   if (!taskId) {
     return {
       ok: false,
-      status: 502,
-      body: { message: '未返回 task_id', code: body.code },
+      httpStatus: 502,
+      message: '创建任务成功但未返回 task_id。',
+      code: json.code,
       raw,
-      model,
     };
   }
 
-  return { ok: true, taskId, model, raw };
+  return { ok: true, taskId, raw };
 }
 
-async function pollTaskUntilDone(
+async function pollUntilImageOrTimeout(
   apiKey: string,
   taskId: string,
 ): Promise<
   | { ok: true; imageUrls: string[] }
-  | { ok: false; error: string; code?: string; details?: string }
+  | { ok: false; message: string; code?: string; raw?: string }
 > {
-  const deadline = Date.now() + 110_000;
+  const deadline = Date.now() + POLL_DEADLINE_MS;
+
   while (Date.now() < deadline) {
-    await sleep(1600);
-    const poll = await fetch(taskUrl(taskId), {
+    await sleep(POLL_INTERVAL_MS);
+
+    const res = await fetch(taskStatusUrl(taskId), {
       headers: { Authorization: `Bearer ${apiKey}` },
     });
-    const pollText = await poll.text();
-    let pollJson: TaskBody;
-    try {
-      pollJson = JSON.parse(pollText) as TaskBody;
-    } catch {
-      continue;
-    }
+    const raw = await res.text();
+    const json = parseDashScopeJson(raw);
+    if (!json) continue;
 
-    const status = pollJson?.output?.task_status;
+    const status = json.output?.task_status;
+
     if (status === 'SUCCEEDED') {
-      const urls = (pollJson.output?.results ?? [])
+      const urls = (json.output?.results ?? [])
         .map((r) => (typeof r?.url === 'string' ? r.url : ''))
         .filter(Boolean);
       if (urls.length === 0) {
         return {
           ok: false,
-          error: '任务成功但未返回图片 URL。',
-          details: pollText.slice(0, 2000),
+          message: '任务已完成但未返回图片 URL。',
+          raw: raw.slice(0, 2000),
         };
       }
       return { ok: true, imageUrls: urls };
     }
+
     if (status === 'FAILED' || status === 'CANCELED' || status === 'UNKNOWN') {
       return {
         ok: false,
-        error: pollJson.output?.message ?? '文生图任务失败。',
-        code: pollJson.output?.code,
-        details: pollText.slice(0, 2000),
+        message: json.output?.message ?? '文生图任务失败。',
+        code: json.output?.code,
+        raw: raw.slice(0, 2000),
       };
     }
   }
 
-  return { ok: false, error: '等待通义万相结果超时，请稍后重试。' };
+  return {
+    ok: false,
+    message: `等待任务结果超时（>${POLL_DEADLINE_MS / 1000}s），请稍后重试。`,
+  };
+}
+
+function jsonError(
+  message: string,
+  status: number,
+  extra?: Record<string, unknown>,
+) {
+  return NextResponse.json({ error: message, message, ...extra }, { status });
 }
 
 export async function POST(req: Request) {
   try {
     const apiKey = process.env.DASHSCOPE_API_KEY?.trim();
     if (!apiKey) {
-      return NextResponse.json(
-        { error: '请配置环境变量 DASHSCOPE_API_KEY（阿里云百炼北京地域 API Key）。' },
-        { status: 500 },
+      return jsonError(
+        '环境变量 DASHSCOPE_API_KEY 未配置或为空，请在 .env.local 中设置阿里云百炼 API Key。',
+        500,
       );
     }
 
@@ -200,98 +196,70 @@ export async function POST(req: Request) {
     const customNeg =
       typeof body?.negativePrompt === 'string' ? body.negativePrompt.trim() : '';
 
-    let prompt = customPrompt;
+    let userPrompt = customPrompt;
     let negativePrompt = customNeg;
 
     if (presetId) {
       const preset = XHS_REPORT_MONETIZATION_PRESETS.find((p) => p.id === presetId);
       if (!preset) {
-        return NextResponse.json({ error: '未知的 presetId。' }, { status: 400 });
+        return jsonError('未知的 presetId。', 400);
       }
-      prompt = preset.wanxiangPrompt;
+      userPrompt = preset.wanxiangPrompt;
       negativePrompt = preset.wanxiangNegativePrompt ?? customNeg;
     }
 
-    if (!prompt) {
-      return NextResponse.json(
-        { error: '需要提供 presetId 或 prompt。' },
-        { status: 400 },
-      );
+    if (!userPrompt) {
+      return jsonError('需要提供 presetId 或 prompt。', 400);
     }
 
-    const input: { prompt: string; negative_prompt?: string } = { prompt };
+    const promptForModel = `${PROMPT_PREFIX} ${userPrompt}`;
+    const input: { prompt: string; negative_prompt?: string } = {
+      prompt: promptForModel,
+    };
     if (negativePrompt) input.negative_prompt = negativePrompt;
 
-    let usedModel = MODEL_V1;
-    let create = await createImageTask(apiKey, MODEL_V1, input);
+    let create = await createAsyncTask(apiKey, MODEL_PRIMARY, input);
+    let usedModel = MODEL_PRIMARY;
 
-    if (
-      !create.ok &&
-      create.model === MODEL_V1 &&
-      isWanxV1PermissionError(create.status, create.body, create.raw)
-    ) {
+    if (!create.ok) {
       console.warn(
-        '[wanxiang] wanx-v1 无权限或不可用，自动切换至',
-        MODEL_V21,
-        create.body.message ?? create.body.code,
+        `[wanxiang] ${MODEL_PRIMARY} 失败，切换 ${MODEL_FALLBACK}:`,
+        create.message,
       );
-      usedModel = MODEL_V21;
-      create = await createImageTask(apiKey, MODEL_V21, input);
+      create = await createAsyncTask(apiKey, MODEL_FALLBACK, input);
+      usedModel = MODEL_FALLBACK;
     }
 
     if (!create.ok) {
-      const errMsg =
-        create.body.message ?? create.body.output?.message ?? '创建文生图任务失败。';
-      return NextResponse.json(
-        {
-          error: errMsg,
-          message: errMsg,
-          code: create.body.code ?? create.body.output?.code,
-          model: create.model,
-          details: create.raw.slice(0, 2000),
-        },
-        { status: create.status >= 400 && create.status < 600 ? create.status : 502 },
-      );
+      return jsonError(create.message, create.httpStatus >= 400 ? create.httpStatus : 502, {
+        code: create.code,
+        model: usedModel,
+        details: create.raw.slice(0, 2000),
+      });
     }
 
-    const poll = await pollTaskUntilDone(apiKey, create.taskId);
-    if (!poll.ok) {
-      return NextResponse.json(
-        {
-          error: poll.error,
-          message: poll.error,
-          code: poll.code,
-          taskId: create.taskId,
-          model: usedModel,
-          details: poll.details,
-        },
-        { status: poll.error.includes('超时') ? 504 : 502 },
-      );
+    const polled = await pollUntilImageOrTimeout(apiKey, create.taskId);
+    if (!polled.ok) {
+      return jsonError(polled.message, polled.message.includes('超时') ? 504 : 502, {
+        code: polled.code,
+        taskId: create.taskId,
+        model: usedModel,
+        details: polled.raw,
+      });
     }
 
     return NextResponse.json({
       taskId: create.taskId,
       model: usedModel,
-      imageUrls: poll.imageUrls,
+      imageUrls: polled.imageUrls,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const details =
-      err instanceof Error
-        ? (err.stack ?? err.message)
-        : typeof err === 'object' && err !== null
-          ? JSON.stringify(err)
-          : String(err);
+      err instanceof Error ? err.stack ?? err.message : JSON.stringify(err);
 
-    console.error('[wanxiang] unhandled error:', message, details);
+    console.error('[wanxiang]', message);
 
-    return NextResponse.json(
-      {
-        error: message,
-        message,
-        details,
-      },
-      { status: 500 },
-    );
+    return jsonError(message, 500, { details });
   }
 }
